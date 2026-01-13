@@ -1,0 +1,114 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup MSBuild
+      uses: microsoft/setup-msbuild@v2
+
+    - name: Setup NuGet
+      uses: NuGet/setup-nuget@v2
+
+    - name: Extract version from tag
+      if: startsWith(github.ref, 'refs/tags/v')
+      id: get_version
+      shell: pwsh
+      run: |
+        $tag = "${{ github.ref_name }}"
+        $version = $tag -replace '^v', ''
+        echo "VERSION=$version" >> $env:GITHUB_OUTPUT
+        echo "Building version: $version"
+
+    - name: Update VSIX manifest version
+      if: startsWith(github.ref, 'refs/tags/v')
+      shell: pwsh
+      run: |
+        $manifestPath = "source.extension.vsixmanifest"
+        $version = "${{ steps.get_version.outputs.VERSION }}"
+
+        [xml]$manifest = Get-Content $manifestPath
+        $manifest.PackageManifest.Metadata.Identity.Version = $version
+        $manifest.Save($manifestPath)
+
+        Write-Host "Updated VSIX manifest to version $version"
+
+    - name: Restore NuGet packages
+      run: nuget restore VSJumpyPlugin.csproj
+
+    - name: Build solution
+      run: msbuild VSJumpyPlugin.csproj /p:Configuration=Release /p:DeployExtension=false /p:ZipPackageCompressionLevel=normal /v:m
+
+    - name: Find VSIX file
+      id: find_vsix
+      shell: pwsh
+      run: |
+        $vsixFile = Get-ChildItem -Path . -Filter *.vsix -Recurse | Select-Object -First 1
+        if ($vsixFile) {
+          echo "VSIX_PATH=$($vsixFile.FullName)" >> $env:GITHUB_OUTPUT
+          echo "VSIX_NAME=$($vsixFile.Name)" >> $env:GITHUB_OUTPUT
+          Write-Host "Found VSIX: $($vsixFile.FullName)"
+        } else {
+          Write-Error "No VSIX file found"
+          exit 1
+        }
+
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: vsix-package
+        path: ${{ steps.find_vsix.outputs.VSIX_PATH }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download build artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: vsix-package
+
+    - name: Extract version from tag
+      id: get_version
+      run: |
+        VERSION=${GITHUB_REF_NAME#v}
+        echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+        echo "Release version: $VERSION"
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        name: Release ${{ github.ref_name }}
+        draft: false
+        prerelease: false
+        files: '*.vsix'
+        body: |
+          ## Jumpy - Quick Cursor Navigation ${{ steps.get_version.outputs.VERSION }}
+
+          ### Installation
+          1. Download the `.vsix` file below
+          2. Close all Visual Studio instances
+          3. Double-click the `.vsix` file to install
+          4. Restart Visual Studio
+
+          ### Usage
+          Press `Shift+Enter` to activate jump mode, then type two letters to jump to any visible word.
+
+          See the [README](https://github.com/${{ github.repository }}) for more details.
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
